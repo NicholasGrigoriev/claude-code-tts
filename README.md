@@ -129,7 +129,9 @@ The `hook_stop.py` script uses Claude Code's [Stop hook](https://docs.anthropic.
 4. **Haiku decides:** Haiku analyzes the exchange — was this a significant task completion? An error that needs attention? Or just routine chat? It responds with either a short spoken message or `NO_SPEAK`
 5. **Speak or stay silent:** If Haiku returns a message, the hook sends it to the TTS server. If `NO_SPEAK`, nothing happens
 
-The decision prompt tells Haiku to speak on significant completions, unexpected errors, and long-running task results — and to stay silent during interactive chat, trivial edits, and mid-task status updates. The personality of the spoken message is controlled by `prompt.txt` (see [Customizing the voice personality prompt](#customizing-the-voice-personality-prompt)).
+The hook also computes how long Claude was working (from transcript timestamps) and uses duration as a key signal: under 1 minute leans towards silence, 3+ minutes strongly leans towards speaking, and 5+ minutes **always** triggers a notification — the user has almost certainly context-switched by then.
+
+The personality of the spoken message is controlled by `prompt.txt` (see [Customizing the voice personality prompt](#customizing-the-voice-personality-prompt)).
 
 This approach requires no `CLAUDE.md` changes — the hook handles everything autonomously. It costs roughly one Haiku call per Claude response (fast and cheap).
 

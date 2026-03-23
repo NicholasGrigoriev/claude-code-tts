@@ -29,6 +29,13 @@ DECISION_PROMPT = """{personality}
 
 Your job: decide if the user should get a SHORT audio notification about what just happened.
 
+## Duration signal:
+The assistant worked for approximately {duration}. Use this as a key signal:
+- Under 1 minute: likely a quick answer or trivial edit — lean towards NO_SPEAK
+- 1-3 minutes: moderate work — use the content-based rules below to decide
+- 3-5 minutes: significant work — the user has likely context-switched, strongly lean towards SPEAK
+- 5+ minutes: ALWAYS SPEAK — the user has almost certainly stepped away and needs a notification
+
 ## SPEAK when:
 - A significant multi-step task was just completed (refactoring, migration, feature implementation)
 - Something unexpected happened that needs the user's decision (build failure, test regression, blocker)
@@ -42,6 +49,8 @@ Your job: decide if the user should get a SHORT audio notification about what ju
 - The response is just asking the user a question (they'll read it)
 - The response is mid-task status (not a completion or blocker)
 - The last assistant message is very short (a few sentences of chat)
+
+Note: Duration rules take priority. If work took 5+ minutes, ALWAYS speak regardless of content rules.
 
 ## Last exchange:
 {exchange}
@@ -67,8 +76,16 @@ def load_personality():
 
 
 def read_last_messages(transcript_path, max_messages=6):
-    """Read the last few user/assistant text messages from the transcript tail."""
+    """Read the last few user/assistant text messages from the transcript tail.
+
+    Returns (messages, duration_seconds) where duration_seconds is the time
+    between the last user message and the last assistant message, or None
+    if timestamps are unavailable.
+    """
     messages = []
+    last_user_ts = None
+    last_assistant_ts = None
+
     try:
         with open(transcript_path, encoding="utf-8") as f:
             # Only read the tail for efficiency
@@ -79,7 +96,7 @@ def read_last_messages(transcript_path, max_messages=6):
                 f.readline()  # skip partial line
             lines = f.readlines()
     except OSError:
-        return []
+        return [], None
 
     for line in lines:
         line = line.strip()
@@ -94,6 +111,7 @@ def read_last_messages(transcript_path, max_messages=6):
                 continue
             role = msg.get("role")
             content = msg.get("content", "")
+            timestamp = obj.get("timestamp")
 
             if isinstance(content, list):
                 parts = []
@@ -111,11 +129,37 @@ def read_last_messages(transcript_path, max_messages=6):
             if not text or text.startswith("<local-command"):
                 continue
 
+            if role == "user" and timestamp:
+                last_user_ts = timestamp
+            elif role == "assistant" and timestamp:
+                last_assistant_ts = timestamp
+
             messages.append({"role": role, "text": text})
         except (json.JSONDecodeError, KeyError):
             continue
 
-    return messages[-max_messages:]
+    # Compute duration between last user message and last assistant message
+    duration = None
+    if last_user_ts and last_assistant_ts:
+        try:
+            from datetime import datetime
+
+            def parse_ts(ts):
+                if isinstance(ts, (int, float)):
+                    return datetime.fromtimestamp(ts / 1000 if ts > 1e12 else ts)
+                if isinstance(ts, str):
+                    # ISO 8601
+                    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                return None
+
+            t_user = parse_ts(last_user_ts)
+            t_asst = parse_ts(last_assistant_ts)
+            if t_user and t_asst and t_asst > t_user:
+                duration = (t_asst - t_user).total_seconds()
+        except Exception:
+            pass
+
+    return messages[-max_messages:], duration
 
 
 def check_tts_server():
@@ -147,9 +191,20 @@ def main():
     if not check_tts_server():
         return
 
-    messages = read_last_messages(transcript_path)
+    messages, duration_secs = read_last_messages(transcript_path)
     if not messages:
         return
+
+    # Format duration for the prompt
+    if duration_secs is not None:
+        mins = int(duration_secs // 60)
+        secs = int(duration_secs % 60)
+        if mins > 0:
+            duration_str = f"{mins} minute{'s' if mins != 1 else ''} {secs} seconds"
+        else:
+            duration_str = f"{secs} seconds"
+    else:
+        duration_str = "unknown (timestamps unavailable)"
 
     # Build the exchange context (truncate long messages)
     exchange = "\n".join(
@@ -159,7 +214,9 @@ def main():
     )
 
     personality = load_personality()
-    prompt = DECISION_PROMPT.format(personality=personality, exchange=exchange)
+    prompt = DECISION_PROMPT.format(
+        personality=personality, duration=duration_str, exchange=exchange
+    )
 
     # Call Haiku — cheap, fast, no tools, no session persistence
     try:
