@@ -84,6 +84,8 @@ There are two approaches to making Claude speak — you can use either or both.
 
 Add instructions to your `~/.claude/CLAUDE.md` telling Claude when and how to call the TTS server. This gives you full control over the voice personality and behavior.
 
+Add instructions to your `CLAUDE.md` that tell Claude how to call the TTS server, when it should and shouldn't speak, and how to formulate what it says. The key is giving Claude clear criteria to **analyze its own output** and decide whether the result warrants an audio notification — and if so, what specifically to report.
+
 Example instructions to add to your `CLAUDE.md`:
 
 ```markdown
@@ -109,15 +111,27 @@ when appropriate. Call via Bash (run_in_background):
 **How to speak:**
 - Keep it to one short sentence, two max
 - Be specific about what happened: "The API refactoring is done, all tests pass" not "I'm done"
+- Don't narrate what you're about to do, only what's complete or what you need
+- Mention concrete results: test counts, file names, error messages — not vague summaries
 ```
 
-You can customize the personality, tone, and speaking rules to match your preferences.
+These instructions work because Claude evaluates its own response against the criteria before deciding to call the TTS endpoint. It sees what it just did (edited 12 files, ran tests, hit an error) and applies the rules to decide: is this worth an audio notification, and if so, what's the one-sentence summary?
+
+You can customize the personality and tone by adding style guidance. For example, adding `"Speak in a calm, professional tone"` or `"Be enthusiastic about wins"` changes how Claude formulates the spoken text.
 
 ### Approach 2: Autonomous (Stop hook with Haiku)
 
-The `hook_stop.py` script runs automatically after every Claude response. It reads the conversation transcript, sends the last few messages to Claude Haiku (fast and cheap), and Haiku decides whether the response warrants an audio notification. If yes, it crafts a short spoken message and sends it to the TTS server.
+The `hook_stop.py` script uses Claude Code's [Stop hook](https://docs.anthropic.com/en/docs/claude-code/hooks) to automatically analyze every response and decide whether to speak. Here's how it works:
 
-This approach requires no `CLAUDE.md` changes — the hook handles everything autonomously.
+1. **Trigger:** Claude Code fires the `Stop` hook after every assistant response
+2. **Read transcript:** The hook reads the last 6 messages from the session transcript (both user and assistant messages, truncated to 600 chars each)
+3. **Ask Haiku:** It spawns a lightweight `claude -p --model haiku` subprocess, passing the conversation excerpt along with a decision prompt that defines when to speak and when to stay silent
+4. **Haiku decides:** Haiku analyzes the exchange — was this a significant task completion? An error that needs attention? Or just routine chat? It responds with either a short spoken message or `NO_SPEAK`
+5. **Speak or stay silent:** If Haiku returns a message, the hook sends it to the TTS server. If `NO_SPEAK`, nothing happens
+
+The decision prompt tells Haiku to speak on significant completions, unexpected errors, and long-running task results — and to stay silent during interactive chat, trivial edits, and mid-task status updates. The personality of the spoken message is controlled by `prompt.txt` (see [Customizing the voice personality prompt](#customizing-the-voice-personality-prompt)).
+
+This approach requires no `CLAUDE.md` changes — the hook handles everything autonomously. It costs roughly one Haiku call per Claude response (fast and cheap).
 
 ### Auto-start server on session start
 
