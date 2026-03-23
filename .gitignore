@@ -1,0 +1,7 @@
+models/
+__pycache__/
+*.pyc
+*.wav
+.venv/
+uv.lock
+prompt.txt

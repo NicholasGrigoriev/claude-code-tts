@@ -1,0 +1,13 @@
+[project]
+name = "claude-tts"
+version = "0.1.0"
+description = "Local TTS voice feedback for Claude Code using Kokoro-ONNX"
+requires-python = ">=3.10"
+dependencies = [
+    "kokoro-onnx>=0.4.7",
+    "onnxruntime>=1.24.0",
+    "numpy>=2.0.0",
+]
+
+[dependency-groups]
+dev = []
