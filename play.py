@@ -1,39 +1,77 @@
-"""WAV generation and playback utility for Kokoro TTS."""
+"""WAV generation and playback utility for Kokoro TTS.
 
-import ctypes
+Linux port: the original used winsound + Windows MCI (ctypes.windll.winmm).
+Here playback shells out to ffplay/mpv/paplay, which speak to PipeWire.
+Public API is unchanged, so server.py and the hooks call it the same way.
+"""
+
 import os
+import shutil
+import subprocess
 import tempfile
+import threading
 import wave
 
 import numpy as np
-import winsound
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CHIME_PATH = os.path.join(_SCRIPT_DIR, "chime_ent.mp3")
 
-_winmm = ctypes.windll.winmm
-_mci_buf = ctypes.create_unicode_buffer(256)
-_mci_counter = 0
+# Live playback processes, so stop_playback() can cut them off mid-sentence
+# the way SND_PURGE used to.
+_procs = []
+_procs_lock = threading.Lock()
 
 
-def _mci_play(path, volume=500):
-    """Play any audio file (WAV, MP3, etc.) via Windows MCI. Blocks until done.
+def _build_cmd(path, volume_pct):
+    """Command line for playing `path` at `volume_pct` (0-100), no window, no output."""
+    if shutil.which("ffplay"):
+        return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+                "-af", f"volume={volume_pct / 100:.2f}", path]
+    if shutil.which("mpv"):
+        return ["mpv", "--no-video", "--really-quiet",
+                f"--volume={volume_pct}", path]
+    if shutil.which("paplay"):
+        # paplay is WAV-only; volume is on a 0-65536 scale
+        return ["paplay", f"--volume={int(volume_pct * 655.36)}", path]
+    raise RuntimeError("No audio player found (install ffmpeg, mpv, or libpulse)")
 
-    volume: 0-1000 (MCI scale). Default 500 = half volume.
-    """
-    global _mci_counter
-    _mci_counter += 1
-    alias = f"tts{_mci_counter}"
-    _winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', _mci_buf, 256, 0)
-    _winmm.mciSendStringW(f"setaudio {alias} volume to {volume}", _mci_buf, 256, 0)
-    _winmm.mciSendStringW(f"play {alias} wait", _mci_buf, 256, 0)
-    _winmm.mciSendStringW(f"close {alias}", _mci_buf, 256, 0)
+
+def _spawn(path, volume_pct):
+    proc = subprocess.Popen(
+        _build_cmd(path, volume_pct),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+    )
+    with _procs_lock:
+        _procs.append(proc)
+    return proc
+
+
+def _reap():
+    """Drop finished processes from the tracking list."""
+    with _procs_lock:
+        _procs[:] = [p for p in _procs if p.poll() is None]
+
+
+def _play_file(path, volume_pct=100, block=True):
+    proc = _spawn(path, volume_pct)
+    if block:
+        proc.wait()
+        _reap()
+    return proc
 
 
 def play_chime():
-    """Play the communicator chime. Blocks until done."""
+    """Play the communicator chime at half volume. Blocks until done."""
     if os.path.exists(CHIME_PATH):
-        _mci_play(CHIME_PATH)
+        _play_file(CHIME_PATH, volume_pct=50, block=True)
+
+
+def play_file_sync(path, volume_pct=100):
+    """Play an existing audio file synchronously (blocks until done)."""
+    _play_file(path, volume_pct=volume_pct, block=True)
 
 
 def samples_to_wav(samples: np.ndarray, sample_rate: int) -> str:
@@ -53,7 +91,7 @@ def play_sync(samples: np.ndarray, sample_rate: int):
     """Generate WAV and play synchronously (blocks until done)."""
     path = samples_to_wav(samples, sample_rate)
     try:
-        winsound.PlaySound(path, winsound.SND_FILENAME)
+        _play_file(path, block=True)
     finally:
         try:
             os.unlink(path)
@@ -64,10 +102,20 @@ def play_sync(samples: np.ndarray, sample_rate: int):
 def play_async(samples: np.ndarray, sample_rate: int) -> str:
     """Generate WAV and play asynchronously. Returns temp path (caller cleans up)."""
     path = samples_to_wav(samples, sample_rate)
-    winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    _play_file(path, block=False)
     return path
 
 
 def stop_playback():
     """Stop any currently playing audio."""
-    winsound.PlaySound(None, winsound.SND_PURGE)
+    with _procs_lock:
+        live = list(_procs)
+        _procs.clear()
+    for proc in live:
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in live:
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
