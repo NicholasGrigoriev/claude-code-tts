@@ -35,7 +35,7 @@ uv run python server.py --ensure-running
 Send requests:
 
 ```bash
-# Speak
+# Speak (returns 202 immediately; the clip plays from a queue)
 curl -X POST http://localhost:7951/speak \
   -H "Content-Type: application/json" \
   -d '{"text": "The migration is complete, all tests pass."}'
@@ -67,18 +67,27 @@ uv run python speak.py "Hello" bm_lewis   # specify voice
 | `chime` | `true` | Play a chime before and after speech |
 | `chime_delay` | `0.4` | Seconds between opening chime and speech |
 | `chime_end_delay` | `0.2` | Seconds between speech and closing chime |
+| `wait` | `false` | Block until the clip has finished playing (old behaviour) |
+
+**Non-blocking by default.** The request is validated, logged and queued, and the server answers `202 {"status": "queued", "queued": N, "speaking": bool}` within milliseconds. A single worker thread generates and plays clips in arrival order, so two callers speaking at once queue up rather than talking over (or cutting off) each other. With `"wait": true` the response is held until the clip finishes (`200 {"status": "done"}`, or `504` after 120 s).
+
+This matters for Claude Code: because the call returns instantly, Claude can run the `curl` in the **foreground**. Running it as a background task makes Claude Code wake the model again when the task exits (~15 s later, once audio finishes), which produces a pointless extra turn ("TTS delivered…") and fires every `Stop` hook a second time.
 
 ### `GET /health`
 
-Returns `{"status": "ready"}` when the model is loaded.
+Returns `{"status": "ready", "speaking": false, "queued": 0}` when the model is loaded. `speaking` is true while a clip is being generated or played; `queued` is the number of clips waiting behind it.
+
+### `GET /history?n=5`
+
+Returns the last `n` `/speak` requests as `[{"timestamp", "text", "voice"}, …]` (newest last, up to 50 kept). The timestamp is the request's arrival time. The Stop hook uses this to avoid speaking twice about the same thing.
 
 ### `POST /stop`
 
-Cancels current playback immediately.
+Drops every queued clip and cuts off the one playing. Returns `{"status": "stopped", "dropped": N}`.
 
 ## Claude Code Integration
 
-There are two approaches to making Claude speak — you can use either or both.
+There are two approaches to making Claude speak — you can use either or both. They coordinate: the Stop hook is a **safety net** that stays silent whenever something was spoken recently (see [Safety-net behaviour](#safety-net-behaviour)), so enabling both does not make Claude say everything twice.
 
 ### Approach 1: Manual (CLAUDE.md instructions)
 
@@ -92,7 +101,9 @@ Example instructions to add to your `CLAUDE.md`:
 ## Voice Feedback
 
 A local TTS server runs on `localhost:7951`. Use it to give audio feedback
-when appropriate. Call via Bash (run_in_background):
+when appropriate. Call via Bash in the foreground — `/speak` queues the clip
+and returns in milliseconds. Never run it with run_in_background: the finished
+task would wake you for a pointless extra turn.
 
     curl -s -X POST http://localhost:7951/speak -H "Content-Type: application/json" -d '{"text": "your message here"}'
 
@@ -125,7 +136,7 @@ The `hook_stop.py` script uses Claude Code's [Stop hook](https://docs.anthropic.
 
 1. **Trigger:** Claude Code fires the `Stop` hook after every assistant response
 2. **Read transcript:** The hook reads the last 6 messages from the session transcript (both user and assistant messages, truncated to 600 chars each)
-3. **Ask Haiku:** It spawns a lightweight `claude -p --model haiku` subprocess, passing the conversation excerpt along with a decision prompt that defines when to speak and when to stay silent
+3. **Ask Haiku:** It spawns a lightweight `claude -p --model haiku` subprocess (the `haiku` alias always resolves to the newest Haiku; override with `LOBSTER_TTS_MODEL=<model>`), passing the conversation excerpt along with a decision prompt that defines when to speak and when to stay silent
 4. **Haiku decides:** Haiku analyzes the exchange — was this a significant task completion? An error that needs attention? Or just routine chat? It responds with either a short spoken message or `NO_SPEAK`
 5. **Speak or stay silent:** If Haiku returns a message, the hook sends it to the TTS server. If `NO_SPEAK`, nothing happens
 
@@ -133,7 +144,18 @@ The hook also computes how long Claude was working (from transcript timestamps) 
 
 The personality of the spoken message is controlled by `prompt.txt` (see [Customizing the voice personality prompt](#customizing-the-voice-personality-prompt)).
 
-This approach requires no `CLAUDE.md` changes — the hook handles everything autonomously. It costs roughly one Haiku call per Claude response (fast and cheap).
+This approach requires no `CLAUDE.md` changes — the hook handles everything autonomously. It costs at most one Haiku call per Claude response (fast and cheap), and none at all when the safety net below decides there is nothing to do.
+
+#### Safety-net behaviour
+
+Before spending a Haiku call, the hook asks the server two questions and exits quietly if either says "already handled":
+
+1. `GET /health` — is a clip playing or queued right now?
+2. `GET /history?n=1` — was anything spoken in the last `LOBSTER_TTS_DEDUPE_SECS` seconds (default `180`)?
+
+This is what makes Approach 1 and Approach 2 safe to run together: when Claude has already voiced a turn itself, the hook stays silent instead of echoing a second, blander summary 30 seconds later. Only turns Claude left silent get evaluated. Set `LOBSTER_TTS_DEDUPE_SECS=0` to disable the window (the "playing/queued" check still applies).
+
+The history is global across sessions, so a notification from one Claude session will also mute the hook for other sessions during the window. That is the intended trade-off — one voice at a time.
 
 ### Auto-start server on session start
 

@@ -4,6 +4,12 @@ Runs after every Claude response. Reads the transcript, asks Haiku to evaluate
 whether the output warrants an audio notification, and if so, sends the crafted
 message to the TTS server.
 
+Acts as a SAFETY NET, not a second voice: if anything was spoken in the last
+LOBSTER_TTS_DEDUPE_SECS (default 180) -- typically because Claude already
+called /speak itself per CLAUDE.md -- or a clip is playing/queued right now,
+the hook exits before spending a Haiku call. Only turns Claude left silent
+get evaluated.
+
 Personality is customizable: place a prompt.txt file next to this script to
 override the default voice personality. See README for details.
 
@@ -16,7 +22,9 @@ import subprocess
 import sys
 import urllib.request
 
-TTS_URL = "http://localhost:7951/speak"
+TTS_BASE = "http://localhost:7951"
+TTS_URL = f"{TTS_BASE}/speak"
+DEDUPE_SECS = float(os.environ.get("LOBSTER_TTS_DEDUPE_SECS", "180"))
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROMPT_FILE = os.path.join(SCRIPT_DIR, "prompt.txt")
@@ -162,12 +170,37 @@ def read_last_messages(transcript_path, max_messages=6):
     return messages[-max_messages:], duration
 
 
+def _get_json(path, timeout=1):
+    req = urllib.request.Request(f"{TTS_BASE}{path}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
 def check_tts_server():
-    """Quick health check — don't bother if TTS is down."""
+    """Quick health check — returns the /health payload, or None if TTS is down."""
     try:
-        req = urllib.request.Request("http://localhost:7951/health")
-        with urllib.request.urlopen(req, timeout=1) as resp:
-            return json.loads(resp.read()).get("status") == "ready"
+        health = _get_json("/health")
+        return health if health.get("status") == "ready" else None
+    except Exception:
+        return None
+
+
+def recently_spoken(window_secs):
+    """True if the server logged a /speak request within the last window_secs.
+
+    The history timestamp is the request's arrival time, so this catches
+    Claude's own curl even while the clip is still queued. Any error is
+    treated as "not recently" so a flaky endpoint never mutes the hook.
+    """
+    if window_secs <= 0:
+        return False
+    try:
+        from datetime import datetime
+        entries = _get_json("/history?n=1")
+        if not entries:
+            return False
+        last = datetime.fromisoformat(entries[-1]["timestamp"])
+        return (datetime.now() - last).total_seconds() < window_secs
     except Exception:
         return False
 
@@ -188,7 +221,15 @@ def main():
         return
 
     # Skip if TTS server isn't running
-    if not check_tts_server():
+    health = check_tts_server()
+    if health is None:
+        return
+
+    # Safety-net mode: something is already playing/queued, or was spoken
+    # moments ago (usually Claude itself). Don't double up, don't pay Haiku.
+    if health.get("speaking") or health.get("queued"):
+        return
+    if recently_spoken(DEDUPE_SECS):
         return
 
     messages, duration_secs = read_last_messages(transcript_path)
@@ -218,11 +259,15 @@ def main():
         personality=personality, duration=duration_str, exchange=exchange
     )
 
-    # Call Haiku — cheap, fast, no tools, no session persistence
+    # Call Haiku — cheap, fast, no tools, no session persistence.
+    # "haiku" is the Claude Code alias for the NEWEST Haiku (verified 2026-09-02:
+    # resolves to claude-haiku-4-5-20251001; no Haiku 5 exists yet). Keep the
+    # alias so the hook follows future releases; pin via LOBSTER_TTS_MODEL if needed.
+    model = os.environ.get("LOBSTER_TTS_MODEL", "haiku")
     try:
         env = {**os.environ, "CLAUDE_TTS_HOOK": "1"}
         result = subprocess.run(
-            ["claude", "-p", "--model", "haiku", "--no-session-persistence", prompt],
+            ["claude", "-p", "--model", model, "--no-session-persistence", prompt],
             capture_output=True,
             text=True,
             timeout=30,
@@ -243,7 +288,7 @@ def main():
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        urllib.request.urlopen(req, timeout=30)
+        urllib.request.urlopen(req, timeout=5)  # server queues + returns 202
     except Exception:
         pass
 

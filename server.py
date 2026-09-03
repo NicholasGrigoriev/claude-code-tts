@@ -1,7 +1,12 @@
 """Persistent HTTP TTS server. Loads Kokoro once, keeps it warm.
 
+`/speak` is non-blocking: the request is validated, logged, queued and
+answered with 202 straight away. A single worker thread generates and plays
+clips in arrival order, so callers (Claude's curl, the Stop hook) never sit
+waiting on audio. Pass `"wait": true` to get the old blocking behaviour.
+
 Usage:
-    python server.py                 # Run server in foreground
+    python server.py                   # Run server in foreground
     python server.py --ensure-running  # Start as background process if not already up
 """
 
@@ -9,6 +14,7 @@ import argparse
 import atexit
 import json
 import os
+import queue
 import re
 import sys
 import tempfile
@@ -31,15 +37,28 @@ HOST = "localhost"
 PORT = 7951
 LOG_FILE = os.path.join(SCRIPT_DIR, "tts_history.jsonl")
 MAX_LOG_LINES = 50
+WAIT_TIMEOUT = 120  # seconds a `wait: true` caller will block for, at most
 
 LANG_MAP = {
     "a": "en-us", "b": "en-gb", "e": "es", "f": "fr-fr",
     "h": "hi", "i": "it", "j": "ja", "p": "pt-br", "z": "cmn",
 }
 
+DEFAULT_VOICE = "bm_lewis"
+DEFAULT_CHIME_DELAY = 0.4  # seconds between open chime and speech
+DEFAULT_CHIME_END_DELAY = 0.2  # seconds between speech and close chime
+
 kokoro = None
-gen_lock = threading.Lock()
+known_voices = None  # set of voice ids, or None if the model can't list them
 log_lock = threading.Lock()
+
+# Playback pipeline. One worker drains `speak_queue` in order. `/stop` bumps
+# `epoch` and empties the queue; the worker drops any job whose epoch is stale
+# and checks between chime/speech/chime so a stop lands promptly.
+speak_queue = queue.Queue()
+state_lock = threading.Lock()
+epoch = 0
+speaking = False
 
 
 def sanitize_text(text):
@@ -83,8 +102,72 @@ def log_request(text, voice):
                 f.writelines(lines)
         except OSError:
             pass
-DEFAULT_CHIME_DELAY = 0.4  # seconds between open chime and speech
-DEFAULT_CHIME_END_DELAY = 0.2  # seconds between speech and close chime
+
+
+def _job_is_live(job):
+    with state_lock:
+        return job["epoch"] == epoch
+
+
+def _play_job(job):
+    """Generate and play one queued clip. Bails between steps if /stop ran."""
+    lang = LANG_MAP.get(job["voice"][0], "en-us")
+    samples, sr = kokoro.create(job["text"], voice=job["voice"], speed=1.0, lang=lang)
+    samples = samples * 0.5
+    path = samples_to_wav(samples, sr)
+    try:
+        if job["chime"] and _job_is_live(job):
+            play_chime()
+            if job["chime_delay"] > 0:
+                time.sleep(job["chime_delay"])
+        if _job_is_live(job):
+            play_file_sync(path)
+        if job["chime"] and _job_is_live(job):
+            if job["chime_end_delay"] > 0:
+                time.sleep(job["chime_end_delay"])
+            play_chime()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _worker():
+    global speaking
+    while True:
+        job = speak_queue.get()
+        try:
+            if not _job_is_live(job):
+                continue  # cancelled by /stop while still queued
+            with state_lock:
+                speaking = True
+            _play_job(job)
+        except Exception:
+            pass
+        finally:
+            with state_lock:
+                speaking = False
+            job["done"].set()
+            speak_queue.task_done()
+
+
+def stop_all():
+    """Drop every queued clip and cut off the one playing. Returns count dropped."""
+    global epoch
+    with state_lock:
+        epoch += 1
+    dropped = 0
+    while True:
+        try:
+            job = speak_queue.get_nowait()
+        except queue.Empty:
+            break
+        job["done"].set()
+        speak_queue.task_done()
+        dropped += 1
+    stop_playback()
+    return dropped
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -95,7 +178,12 @@ class TTSHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._json(200, {"status": "ready"})
+            with state_lock:
+                self._json(200, {
+                    "status": "ready",
+                    "speaking": speaking,
+                    "queued": speak_queue.qsize(),
+                })
         elif self.path.startswith("/history"):
             self._handle_history()
         else:
@@ -121,8 +209,8 @@ class TTSHandler(BaseHTTPRequestHandler):
         if self.path == "/speak":
             self._handle_speak()
         elif self.path == "/stop":
-            stop_playback()
-            self._json(200, {"status": "stopped"})
+            dropped = stop_all()
+            self._json(200, {"status": "stopped", "dropped": dropped})
         else:
             self._json(404, {"error": "not found"})
 
@@ -137,46 +225,39 @@ class TTSHandler(BaseHTTPRequestHandler):
                 decoded = raw.decode("latin-1")
             body = json.loads(decoded) if decoded else {}
             text = sanitize_text(body.get("text", ""))
-            voice = body.get("voice", "bm_lewis")
-            chime = body.get("chime", True)
-            chime_delay = body.get("chime_delay", DEFAULT_CHIME_DELAY)
-            chime_end_delay = body.get("chime_end_delay", DEFAULT_CHIME_END_DELAY)
+            voice = body.get("voice", DEFAULT_VOICE)
+            wait = bool(body.get("wait", False))
 
             if not text:
                 self._json(400, {"error": "text is required"})
                 return
+            if known_voices is not None and voice not in known_voices:
+                self._json(400, {"error": f"unknown voice: {voice}"})
+                return
 
             log_request(text, voice)
-            stop_playback()
 
-            # Generate speech while chime plays / before playback
-            lang = LANG_MAP.get(voice[0], "en-us")
-            with gen_lock:
-                samples, sr = kokoro.create(text, voice=voice, speed=1.0, lang=lang)
-            samples = samples * 0.5
+            with state_lock:
+                job = {
+                    "text": text,
+                    "voice": voice,
+                    "chime": body.get("chime", True),
+                    "chime_delay": body.get("chime_delay", DEFAULT_CHIME_DELAY),
+                    "chime_end_delay": body.get("chime_end_delay", DEFAULT_CHIME_END_DELAY),
+                    "epoch": epoch,
+                    "done": threading.Event(),
+                }
+                speak_queue.put(job)
+                queued = speak_queue.qsize()
+                busy = speaking
 
-            # Play chime -> delay -> speech
-            if chime:
-                play_chime()
-                if chime_delay > 0:
-                    time.sleep(chime_delay)
+            if wait:
+                finished = job["done"].wait(timeout=WAIT_TIMEOUT)
+                self._json(200 if finished else 504,
+                           {"status": "done" if finished else "timeout"})
+                return
 
-            path = samples_to_wav(samples, sr)
-            try:
-                play_file_sync(path)
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-
-            # End chime
-            if chime:
-                if chime_end_delay > 0:
-                    time.sleep(chime_end_delay)
-                play_chime()
-
-            self._json(200, {"status": "done"})
+            self._json(202, {"status": "queued", "queued": queued, "speaking": busy})
         except Exception as e:
             self._json(500, {"error": str(e)})
 
@@ -232,7 +313,7 @@ def ensure_running():
 
 
 def main():
-    global kokoro
+    global kokoro, known_voices
 
     parser = argparse.ArgumentParser(description="Claude-TTS Server")
     parser.add_argument("--ensure-running", action="store_true",
@@ -246,10 +327,16 @@ def main():
     from kokoro_onnx import Kokoro
 
     kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+    try:
+        known_voices = set(kokoro.get_voices())
+    except Exception:
+        known_voices = None
 
     with open(PID_FILE, "w") as f:
         f.write(str(os.getpid()))
     atexit.register(lambda: os.unlink(PID_FILE) if os.path.exists(PID_FILE) else None)
+
+    threading.Thread(target=_worker, name="tts-worker", daemon=True).start()
 
     server = ThreadingHTTPServer((HOST, PORT), TTSHandler)
     print(f"Claude-TTS listening on {HOST}:{PORT}")
